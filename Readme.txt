@@ -4,7 +4,9 @@
 
 This Scrapy project checks the availability of movies from a provided list in various local library systems and checks for physical media releases (4K, Blu-ray, DVD) on Blu-ray.com.
 
-It takes an Excel file (`movies.xlsx`) as input. Depending on the flags used:
+It takes an Excel file (`movies.xlsx`) as input, and creates a new Excel file with the search results (which libraries have the movies on physical media, including desired editions, along with notes) as output.
+
+Depending on the flags used:
 * **Library Search:** It performs a multi-pass search across configured libraries (first using director info, then potentially a second pass without director info for movies not found in priority locations). It aggregates results and applies filtering logic based on desired formats (`best`, `year`) and library priority before saving to an output Excel file (default: `movies_updated.xlsx`).
 * **Blu-ray Search:** It checks Blu-ray.com for physical media details (4K, BD count, DVD) based on the movie's title and release year. It saves this metadata, merged with the original input, to a separate Excel file (default: `bluray_run.xlsx` if run alone, otherwise uses the `--output` parameter).
 
