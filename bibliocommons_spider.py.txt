@@ -1,0 +1,553 @@
+import scrapy
+import json
+import re
+import pandas as pd
+from itemadapter import ItemAdapter # Still useful for logging final item
+# Make sure utils are correctly imported relative to this file's location
+from library_search.spiders.base_spider import BaseLibrarySpider
+from library_search.utils import prepare_title, extract_author_lastname, get_library_configs
+from library_search.items import MovieItem
+# Logging already configured in run.py, but good practice to get logger here too
+import logging
+logger = logging.getLogger(__name__)
+
+
+class BiblioCommonsSpider(BaseLibrarySpider):
+    """
+    Spider for searching BiblioCommons library websites.
+    Yields separate items for each qualifying library match.
+    Requires pipeline changes for aggregation.
+    """
+    name = 'bibliocommons'
+
+    def __init__(self, *args, **kwargs):
+        super(BiblioCommonsSpider, self).__init__(*args, **kwargs)
+        # Load only BiblioCommons library configurations
+        self.library_configs = [
+            config for config in get_library_configs()
+            if config['type'] == 'bibliocommons'
+        ]
+        if not self.library_configs:
+            logger.error("No BiblioCommons libraries configured!")
+
+    # Override start_requests to loop through movies AND libraries
+    def start_requests(self):
+        """
+        Load movies and yield initial search request for each movie at each library.
+        """
+        try:
+            # movies_df should be loaded by BaseLibrarySpider's __init__ or here
+            # Assuming self.input_file is set correctly
+            self.movies_df = pd.read_excel(self.input_file)
+            logger.info(f"Loaded {len(self.movies_df)} movies from {self.input_file}")
+        except Exception as e:
+            logger.error(f"Failed to load movie data from {self.input_file}: {e}", exc_info=True)
+            return # Stop if we can't load input
+
+        if not self.library_configs:
+            logger.error("No BiblioCommons libraries configured, cannot yield requests.")
+            return
+
+        # For each movie in the input file
+        for index, row in self.movies_df.iterrows():
+            try:
+                movie_data = dict(row) # Original input data
+                title = str(movie_data['title'])
+                director = movie_data['director']
+
+                # Handle NaN/None for 'best'
+                best_raw = movie_data.get('best', None)
+                initial_best = 'None' if (pd.isna(best_raw) or best_raw is None) else str(best_raw)
+
+                # Get and validate edition year (target for specific BD checks)
+                edition_year_str = str(movie_data.get('year', ''))
+                effective_edition_year = edition_year_str if (edition_year_str.isdigit() and len(edition_year_str) == 4) else None
+
+                # Get and validate release_year (used for general item info)
+                release_year_str = str(movie_data.get('release_year', ''))
+                effective_release_year = release_year_str if (release_year_str.isdigit() and len(release_year_str) == 4) else 'None'
+
+                # Prepare titles/names needed for searching and matching
+                director_lastname = extract_author_lastname(director)
+                logger.debug(f"CALCULATED director_lastname for '{director}': '{director_lastname}'")
+                # Get lowercased versions for matching from prepare_title
+                url_title, real_title, _, _, _, _ = prepare_title(title)
+
+                # --- Yield a separate initial request for EACH library ---
+                for library_config in self.library_configs:
+                    query = f"{url_title} {director_lastname}"
+                    url = f"{library_config['url']}/v2/search?query=({query})&searchType=keyword&f_FORMAT={library_config['search_url']['add']}"
+
+                    logger.debug(f"Yielding initial search for '{title}' at {library_config['name']}")
+
+                    request_meta = {
+                    # Pass original movie data for item creation later
+                    'movie': movie_data,
+                    'movie_index': index, # Keep index if needed for pipeline logic
+                    'library_config': library_config, # Specific library for this request
+                    # Pass processed data needed for matching/checks
+                    'real_title': real_title, # Lowercased title
+                    'director_lastname': director_lastname,
+                    'initial_best': initial_best, # User preference
+                    'edition_year': effective_edition_year, # Target edition year (or None)
+                    'release_year': effective_release_year, # Movie release_year
+                    'search_again': False # Initial search attempt
+                    }
+                    logger.debug(f"META BEING SENT: {request_meta!r}")
+                    yield scrapy.Request(
+                        url=url,
+                        callback=self.parse_search_results,
+                        meta=request_meta,
+                        errback=self.handle_error
+                    )
+            except KeyError as e:
+                logger.error(f"Input file missing column header: {e}. Skipping row index {index}.")
+            except Exception as e:
+                logger.error(f"Error preparing requests for row index {index}, title '{row.get('title', 'N/A')}': {e}", exc_info=True)
+
+
+    def parse_search_results(self, response):
+        """Parse search results page for a single library."""
+        meta = response.meta
+        library_config = meta['library_config']
+        movie = meta['movie'] # Original movie data
+        search_again = meta.get('search_again', False)
+
+        logger.debug(f"Parsing search results from {library_config['name']} for '{movie['title']}'")
+
+        # Check for no results
+        no_results_selector = f"div.{library_config['no_results'].get('class', 'cp-empty-search-result')}"
+        no_results = response.css(no_results_selector)
+        if no_results:
+            logger.info(f"No results found in {library_config['name']} for '{movie['title']}' (Director: {meta.get('director_lastname', 'N/A')})")
+            if not search_again:
+                # Try searching again without director
+                logger.debug(f"Attempting search again without director for '{movie['title']}' at {library_config['name']}")
+                url_title, _, _, _, _, _ = prepare_title(movie['title'])
+                url = f"{library_config['url']}/v2/search?query=({url_title.replace('/','%2F')})&searchType=keyword&f_FORMAT={library_config['search_url']['add']}"
+                # Create new meta, copy necessary fields, set search_again=True
+                new_meta = meta.copy()
+                new_meta['search_again'] = True
+                yield scrapy.Request(url=url, callback=self.parse_search_results, meta=new_meta, errback=self.handle_error)
+            # If search_again was already true, or no results even without director, do nothing further for this library.
+            return
+
+        # Process search results
+        item_selector = f"{library_config['item']['element']}.{library_config['item']['class']}"
+        items = response.css(item_selector)
+        logger.info(f"Found {len(items)} items in {library_config['name']} for '{movie['title']}' using selector '{item_selector}'")
+
+        if not items:
+            logger.debug(f"No item elements matched selector for '{movie['title']}' in {library_config['name']}")
+            return # No items found on page
+
+        formats = {} # Build formats for items on *this* page only
+        for i, item in enumerate(items):
+            formats[i] = self.extract_format_info(item, library_config)
+
+        items_yielded = 0
+        for i, item in enumerate(items):
+            logger.debug(f"Processing search result item {i} for '{movie['title']}' at {library_config['name']}...")
+
+            item_title_raw = item.css(f"span.{library_config['title_class']}::text").get()
+            if item_title_raw is None or item_title_raw is Ellipsis: item_title = ""
+            else: item_title = str(item_title_raw).replace('[', '').replace(']', '').strip().lower()
+
+            item_subtitle_elem_raw = item.css('span.cp-subtitle::text').get()
+            if item_subtitle_elem_raw is None or item_subtitle_elem_raw is Ellipsis: item_subtitle = None
+            else: item_subtitle = str(item_subtitle_elem_raw).replace('[', '').replace(']', '').strip().lower()
+
+            href_selector = f"a[data-key='{library_config['link']['value']}']::attr(href)"
+            href = item.css(href_selector).get()
+
+            if not href:
+                logger.debug(f"Href is None for item {i}, continuing to next item.")
+                continue
+
+            detail_url = f"{library_config['url']}{href}"
+            format_str = formats.get(i, "Unknown format") # Get specific format string
+            logger.debug(f"Extracted format_data for item {i}: {format_str}")
+
+            # Yield request for THIS specific detail page
+            logger.debug(f"Yielding request for item {i} to parse_details: {detail_url}")
+            detail_meta = meta.copy() # Start with meta from search request
+            detail_meta.update({ # Add/overwrite with specific info for this item
+                'item_title': item_title,
+                'item_subtitle': item_subtitle,
+                'format_str': format_str # Pass the specific format string
+                # Remove fields no longer needed by parse_details if desired
+            })
+            # Remove keys that were only needed temporarily in this function?
+            # detail_meta.pop('search_again', None) # Example
+
+            yield scrapy.Request(
+                url=detail_url,
+                callback=self.parse_details,
+                meta=detail_meta, # Pass tailored meta
+                errback=self.handle_error
+                )
+            items_yielded += 1
+
+        logger.debug(f"Finished processing search result items for '{movie['title']}' at {library_config['name']}")
+
+
+    def extract_format_info(self, item, library_config):
+        """Extract format information from search result item using updated selectors."""
+        formats = []
+        # Select each distinct format/manifestation block within the search result item
+        copies = item.css('div.manifestation-item.cp-manifestation-list-item.row')
+        logger.debug(f"Found {len(copies)} manifestation blocks (copies) within the search item.")
+
+        for i, copy in enumerate(copies):
+            # Correct selector for the element containing format AND year text
+            format_text_full = copy.css('span.display-info-primary::text').get()
+
+            if format_text_full:
+                format_text_full = format_text_full.strip()
+                logger.debug(f"Manifestation {i+1}: Found raw format text: '{format_text_full}'")
+
+                # Try to parse format and year (e.g., "Blu-ray Disc - 2019", "DVD")
+                format_element = format_text_full
+                pub_year = "no year"
+
+                # Check if the text contains ' - ' likely separating format and year
+                if ' - ' in format_text_full:
+                    parts = format_text_full.rsplit(' - ', 1) # Split only on the last occurrence
+                    potential_format = parts[0].strip()
+                    potential_year = parts[1].strip()
+                    # Basic check if the second part looks like a year
+                    if potential_year.isdigit() and len(potential_year) == 4:
+                        format_element = potential_format
+                        pub_year = potential_year
+                    else:
+                        # If split doesn't yield a year, assume whole string is the format
+                        format_element = format_text_full
+                        pub_year = "no year" # Reset year if parse failed
+                else:
+                    # If no ' - ', assume the whole text is the format type
+                    format_element = format_text_full
+                    pub_year = "no year"
+
+                logger.debug(f"Manifestation {i+1}: Parsed format='{format_element}', year='{pub_year}'")
+
+                # Construct the format entry string (add year specifically for Blu-ray)
+                if 'Blu-ray Disc' in format_element: # Use 'in' for flexibility (e.g., "Blu-ray Disc / DVD")
+                    format_entry = f"Blu-ray Disc {pub_year}" # Standardize to ensure 'Blu-ray Disc' check works later
+                else:
+                    format_entry = format_element # For DVD, Streaming, etc. just use the format name
+
+                formats.append(format_entry)
+            else:
+                logger.debug(f"Manifestation {i+1}: Could not find format text using 'span.display-info-primary::text'")
+
+
+        if formats:
+            # Join unique formats found
+            unique_formats = sorted(list(set(formats)))
+            result = ', '.join(unique_formats)
+            logger.debug(f"Consolidated formats found for item: '{result}'")
+            return result
+        else:
+            logger.warning("Could not extract any format information for this search result item.")
+            return "Unknown format"
+
+
+    def parse_details(self, response):
+        """
+        Parse ONE library item detail page.
+        Yields a MovieItem if a qualifying match is found.
+        """
+        meta = response.meta
+        movie = meta['movie'] # Original movie data
+        library_config = meta['library_config']
+        library_name = library_config['name']
+        # Info specific to the item link that led here:
+        item_title = meta['item_title']
+        item_subtitle = meta['item_subtitle']
+        format_str = meta['format_str'] # Format found on search page for this item
+        # User preferences / context from original input:
+        initial_best_preference = meta['initial_best']
+        target_edition_year = meta['edition_year']
+        release_year = meta['release_year'] # For populating final item
+        url_title, real_title, short_title, main_title, short_main_title, subtitle = prepare_title(movie['title'])
+        director_lastname = meta['director_lastname'] # Already lowercase from meta
+
+        logger.debug(f"--- Entering parse_details ---")
+        logger.debug(f"META BEING RECEIVED: {meta!r}")
+        logger.debug(f"URL: {response.url}")
+        logger.debug(f"Library: {library_name}")
+        logger.debug(f"Original Movie Input: {movie!r}")
+        logger.debug(f"Item Title (from search): {item_title!r}")
+        logger.debug(f"Item Subtitle (from search): {item_subtitle!r}")
+        logger.debug(f"Format String (from search): {format_str!r}")
+        logger.debug(f"Initial Best Preference: {initial_best_preference!r}")
+        logger.debug(f"Target Edition Year: {target_edition_year!r}")
+        logger.debug(f"Movie Release Year: {release_year!r}")
+        logger.debug(f"Prepared Titles: real_title={real_title!r}, short_title={short_title!r}, main_title={main_title!r}, short_main_title={short_main_title!r}, subtitle={subtitle!r}")
+        logger.debug(f"Director Lastname: {director_lastname!r}")
+
+        script_data = response.css('script[type="application/json"]::text').get()
+        if not script_data:
+            logger.warning(f"No JSON data found for URL {response.url} in {library_name}")
+            return # Stop processing this detail page
+
+        try:
+            logger.debug("Attempting to parse JSON data...")
+            data = json.loads(script_data)
+            logger.debug(f"Parsed JSON Data (partial) for library '{library_name}: {json.dumps(data, indent=2)[:2000]}") # Log first 2000 chars
+
+            url_parts = response.url.split('/')
+            metadata_id = url_parts[-1] if url_parts else None
+            if not metadata_id or 'entities' not in data or 'catalogBibs' not in data['entities'] or metadata_id not in data['entities']['catalogBibs']:
+                logger.warning(f"Invalid JSON structure or missing metadata_id for URL {response.url}")
+                return # Stop processing this detail page
+
+            item_data = data['entities']['catalogBibs'][metadata_id]
+            fields = item_data.get('fields', [])
+
+            # Extract necessary info for matching
+            details = []
+            details_alternate_primary = []
+            contributors = []
+            contains = []
+            contains_alternate_primary = []
+
+            for field in fields:
+                category = field.get('category', '')
+                if category == 'DETAILS':
+                    # Robust DETAILS parsing logic
+                    for item in field.get('items', []):
+                        field_name = item.get('fieldName', '')
+                        # Expand field names to check based on potential variations observed or from old script logic if needed
+                        if field_name in ("TITLE", "TITLE_VARIANT", "TITLE_TRANSLATED", "PREFERRED_TITLE", "TITLE_WORK", "VARIANT TITLE"):
+                            for entry in item.get('fieldValues', []):
+                                primary = entry.get('primary', {}).get('values', [''])[0]
+                                secondary_obj = entry.get('secondary')
+                                secondary_val = []
+                                if secondary_obj and hasattr(secondary_obj, 'get'):
+                                    secondary_val = secondary_obj.get('values', [])                                   
+                                secondary = " ".join(secondary_val) if secondary_val else None
+                                # Ensure primary/secondary are strings and handle potential None
+                                primary_str = str(primary) if primary is not None else ""
+                                secondary_str = str(secondary) if secondary is not None else ""
+                                details.append({'primary': primary_str, 'secondary': secondary_str})
+                                # Alternate primary generation logic based on the now lowercased string
+                                if primary_str and '(' in primary_str:
+                                    alt_primary = primary_str.split('(', 1)[0].strip() # Split only once
+                                    details_alternate_primary.append(f"{alt_primary} (") # Keep space for exact match test later if needed
+                elif category == 'CONTRIBUTORS':
+                    # Store the whole contributors structure for later string searching
+                    contributors = field.get('items', []) # Get the list of contributor items
+                elif category == 'CONTAINS':
+                    # Robust CONTAINS parsing logic
+                    for item in field.get('items', []):
+                        for value in item.get('fieldValues', []):
+                            if value is None: continue
+                            if not hasattr(value, 'get'): continue
+                            if value.get('contentLabel') in (None, "Container of"): # Filter based on contentLabel
+                                primary_values = value.get('primary', {}).get('values', [])
+                                secondary_obj = value.get('secondary')
+                                secondary_val = []
+                                if secondary_obj and hasattr(secondary_obj, 'get'):
+                                    secondary_val = secondary_obj.get('values', [])
+                                secondary = " ".join(secondary_val) if secondary_val else None
+                                # Ensure primary/secondary are strings and handle potential None
+                                secondary_str = str(secondary) if secondary is not None else ""
+                                for primary_value in primary_values:
+                                    primary_str = str(primary_value) if primary_value is not None else ""
+                                    contains.append({'primary': primary_str,'secondary': secondary_str})
+                                    # Alternate primary generation logic based on the now lowercased string
+                                    if primary_str and '(' in primary_str:
+                                        alt_primary = primary_str.split('(', 1)[0].strip() # Split only once
+                                        contains_alternate_primary.append(f"{alt_primary} (") # Keep space for exact match test later if needed                                      
+
+                logger.debug(f"Extracted Details for library '{library_name}: {details!r}")
+                logger.debug(f"Extracted Contributors for library '{library_name}: {contributors!r}")
+                logger.debug(f"Extracted Contains for library '{library_name}: {contains!r}")
+                logger.debug(f"Details Alternate Primary Prefixes for library '{library_name}: {details_alternate_primary!r}")
+                logger.debug(f"Contains Alternate Primary Prefixes for library '{library_name}: {contains_alternate_primary!r}")                     
+
+            # --- Perform Matching Logic ---
+            add_it = False
+            # Convert contributors list structure to string for easier searching
+            contributors_str = json.dumps(contributors).lower() # Convert the list of dicts to a JSON string and lowercase it
+            director_found = bool(contributors and director_lastname.lower() in contributors_str)
+
+            logger.debug(f"Director Found Check: director_lastname='{director_lastname}', contributors_str for library '{library_name}='{contributors_str[:500]}...', director_found={director_found}")
+
+            if director_found:
+                # --- Run through Cases 1-5 using item_title, item_subtitle, details, contains ---
+                logger.debug(f"--- Checking Matching Cases (Director Found) ---")
+
+                # Case 1 Clearest case. Search title is same as item title.
+                case1_check =  item_subtitle is None and (real_title == item_title or short_title == item_title)
+                logger.debug(f"Case 1 Check: item_subtitle is None ({item_subtitle is None}), real_title == item_title ({real_title == item_title}), short_title == item_title ({short_title == item_title}) -> Result: {case1_check}")
+                if case1_check:
+                    add_it = True
+                    logger.debug(f"Match found for library '{library_name} via Case 1")
+
+                # Case 2 If the thumbnail item has a subtitle, checking the whole thing against the whole search title.
+                case2_pre_check = not add_it and item_subtitle and isinstance(item_subtitle, str) and isinstance(item_title, str)
+                case2_regex_check = False
+                regex_pattern = 'N/A'
+                if case2_pre_check:
+                    try:
+                        regex_pattern = f"^{re.escape(item_title)}[:|,] {re.escape(item_subtitle)}" # Use re.escape to handle special characters in titles/subtitles
+                        case2_regex_check = bool(re.fullmatch(regex_pattern, real_title))  # Check if regex matches
+                    except Exception as e:  logger.error(f"Regex error Case 2: {e}")
+                logger.debug(f"Case 2 Check: PreCheck=({bool(case2_pre_check)}), Regex=('{regex_pattern}' vs '{real_title}') -> Result: {case2_regex_check}")
+                if case2_regex_check: # Check result from logging block
+                    add_it = True
+                    logger.debug(f"Match found for library '{library_name} via Case 2")
+
+                # Case 3 If the search title has been broken into main title and subtitle, fairly definite match if the main title is the same as the thumbnail item's main title and the subtitle at least shows up in the thumbnail item's subtitle.
+                case3_pre_check = not add_it and main_title != real_title and item_subtitle and isinstance(item_subtitle, str) and isinstance(item_title, str) and subtitle # Ensure subtitle from input exists
+                case3_title_check = False
+                case3_subtitle_check = False
+                if case3_pre_check:
+                    case3_title_check = (main_title == item_title or short_main_title == item_title)
+                    case3_subtitle_check = (subtitle in item_subtitle) # Check input subtitle exists
+                logger.debug(f"Case 3 Check: PreCheck=({bool(case3_pre_check)}), TitleCheck(main='{main_title}' or short_main='{short_main_title}' vs item='{item_title}') -> {case3_title_check}, SubtitleCheck(sub='{subtitle}' in item_sub='{item_subtitle}') -> {case3_subtitle_check}")
+                if case3_pre_check and case3_title_check and case3_subtitle_check:
+                    add_it = True
+                    logger.debug(f"Match found for library '{library_name} via Case 3")
+                #The following two conditions depend on there being a "Contains" field, which there isn't always.     
+                # Case 4 (Details) search title is exact match for one of the titles in Contains, either by itself or something like Title (Motion Picture).
+                if contains and not add_it:
+                    logger.debug(f"--- Checking Case 4 (Contains) ---")
+                    for i, contain_entry in enumerate(contains):
+                        primary = contain_entry.get('primary', '')
+                        # Check 1: Exact title match against primary contained item
+                        cond4b_exact = (real_title == primary or short_title == primary)
+                        # Check 2: Alternate primary match (handles titles like "Title (Motion picture)")
+                        cond4b_alt = (f"{real_title} (" in contains_alternate_primary or f"{short_title} (" in contains_alternate_primary)
+                        logger.debug(f"  Contain[{i}]: primary='{primary}'. Exact Check (real='{real_title}' || short='{short_title}') -> {cond4b_exact}. Alt Check -> {cond4b_alt}")
+                        if cond4b_exact or cond4b_alt:
+                            add_it = True
+                            logger.debug(f"  Match found for library '{library_name} via Case 4 (Contains - Title Match)")
+                            break # Exit loop once match is found
+                # Case 5 (Contains) the search title has been broken into main_title and subtitle, and both are in the same entry in Contains.
+                if contains and not add_it and main_title != real_title and subtitle:
+                    logger.debug(f"--- Checking Case 5 (Contains - Subtitle) ---")
+                    for i, contain_entry in enumerate(contains):
+                        primary = contain_entry.get('primary', '')
+                        secondary = contain_entry.get('secondary', '')
+                        # Check 1: Main title matches primary contained item?
+                        cond5b_main_match = (main_title in primary or short_main_title in primary)
+                        # Check 2: Subtitle matches secondary OR primary contained item?
+                        cond5b_sub_match = (subtitle in secondary or subtitle in primary)
+                        logger.debug(f"  Contain[{i}]: primary='{primary}', secondary='{secondary}'. Main Check (main='{main_title}' || short_main='{short_main_title}') -> {cond5b_main_match}. Sub Check (sub='{subtitle}') -> {cond5b_sub_match}")
+                        if cond5b_main_match and cond5b_sub_match:
+                             add_it = True
+                             logger.debug(f"  Match found for library '{library_name} via Case 5 (Contains - Subtitle Match)")
+                             break # Exit loop once match is found
+                        
+            logger.debug(f"Final Match Status: add_it = {add_it}")
+
+            # --- Yield Item ONLY if definite match AND physical format criteria met ---
+            if add_it:
+                logger.debug(f"Initial match found for '{movie['title']}' at {library_name}. Checking format...")
+                has_bd = 'Blu-ray Disc' in format_str
+                has_dvd = 'DVD' in format_str and 'Blu-ray' not in format_str
+                is_physical = has_bd or has_dvd
+
+                logger.debug(f"Format Check: format_str='{format_str}', has_bd={has_bd}, has_dvd={has_dvd}, is_physical={is_physical}")
+
+                should_yield_item = False
+                note_for_item = f"{library_name} has it on {format_str}" # Default note
+                best_status_update = initial_best_preference # Use initial preference
+                library_list_for_item = []
+                possible_list_for_item = []
+                logger.debug(f"--- Checking Yield Conditions ---")
+                logger.debug(f"Initial Best Pref: {initial_best_preference}")
+
+                if initial_best_preference == 'BD':
+                    logger.debug(f"Yield Check (Pref=BD): has_bd={has_bd}")
+                    if has_bd:
+                        # Check if the target edition year is present in the format string
+                        year_matches = target_edition_year and f" {target_edition_year}" in format_str
+                        logger.debug(f"Yield Check (Pref=BD, has_bd=True): target_year='{target_edition_year}', format_str='{format_str}', year_matches={year_matches}")
+                        if year_matches:
+                            should_yield_item = True
+                            note_for_item = f"Found specific BD ({target_edition_year}) at {library_name} ({format_str})"
+                            best_status_update = 'BD' # Confirm best found
+                            library_list_for_item = [library_name] # This is the one!
+                        else:
+                            # Found BD but wrong/no year - add to possible, still yield item for aggregation
+                            possible_note = f"{library_name} has BD (edition year mismatch/unspecified: '{format_str}')"
+                            possible_list_for_item = [possible_note] # Add to possible list for this potential yield
+                            logger.debug(f"Adding to possible (BD mismatch): {possible_note}")
+                            should_yield_item = True # Yield even if mismatch, pipeline needs to aggregate possible notes
+                            library_list_for_item = [] # Don't add to main library list if year mismatches
+                            note_for_item = note_for_item # Keep original note alongside possible note
+                    elif has_dvd: # Wanted BD, found DVD -> Note it, yield item
+                        logger.debug(f"Yield Check (Pref=BD, has_bd=False): has_dvd={has_dvd}")
+                        should_yield_item = True
+                        library_list_for_item = [library_name]
+                        note_for_item = f"{library_name} has DVD ({format_str})"
+                        # Keep best_status_update as 'BD' (preference)
+                    else: # Wanted BD, found non-physical -> Note it, yield item.
+                        logger.debug(f"Yield Check (Pref=BD, has_bd=False, has_dvd=False): Found other format.")
+                        should_yield_item = True
+                        note_for_item = f"{library_name} has it on {format_str} (NOTE: Not the target BD format)"
+                        library_list_for_item = [] # Non-physical
+
+                elif initial_best_preference == 'None':
+                    logger.debug(f"Yield Check (Pref=None): has_bd={has_bd}, has_dvd={has_dvd}")
+                    if has_bd:
+                        should_yield_item = True
+                        library_list_for_item = [library_name]
+                        note_for_item = f"Found BD at {library_name} ({format_str})"
+                        best_status_update = 'BD' # Upgrade best status
+                    elif has_dvd:
+                        should_yield_item = True
+                        library_list_for_item = [library_name]
+                        note_for_item = f"{library_name} has DVD ({format_str})"
+                        # best_status_update remains 'None'
+                    else: # Found non-physical or unknown
+                        should_yield_item = True
+                        note_for_item = f"{library_name} has it on ({format_str})"
+                        library_list_for_item = [] # Non-physical
+                        # best_status_update remains 'None'
+
+                logger.debug(f"Final Yield Decision: should_yield_item = {should_yield_item}")
+                logger.debug(f"Item Data if Yielded: libraries={library_list_for_item!r}, notes='{[note_for_item]!r}', possible={possible_list_for_item!r}, best='{best_status_update}'")
+
+                # --- If this specific result should be yielded ---
+                if should_yield_item:
+                    # Create a NEW item just for this result
+                    movie_item = MovieItem()
+                    movie_item['title'] = meta['movie']['title'] # Original title
+                    movie_item['release_year'] = release_year # Use RELEASE year for item
+                    movie_item['director'] = meta['movie']['director'] # Original director
+                    movie_item['best'] = best_status_update # Best format found *considering this item*
+                    movie_item['year'] = target_edition_year
+                    movie_item['libraries'] = library_list_for_item # List contains only this lib (if physical/match)
+                    movie_item['notes'] = [note_for_item] # List contains only this note
+                    movie_item['possible'] = possible_list_for_item # List contains only this possible note (if any)
+                    movie_item['format'] = None # This spider doesn't set the final format
+
+                    logger.debug(f"Yielding item for match at {library_name}: {dict(ItemAdapter(movie_item))!r}")
+                    yield movie_item
+                    # No return needed, let callback finish
+
+            # If add_it was False, or shouldn't yield, do nothing further for this detail page
+            else: # If add_it was False
+                logger.debug(f"No yield: add_it was False.")
+            logger.debug(f"--- Exiting parse_details for {response.url} ---")
+
+        except json.JSONDecodeError:
+             logger.error(f"Error parsing JSON for URL {response.url} in {library_name}", exc_info=True)
+             # Do not yield anything, let this request end
+        except Exception as e:
+             logger.error(f"Unexpected error in parse_details for {response.url}: {e}", exc_info=True)
+             # Do not yield anything, let this request end
+
+    # Simplified handle_error - just log for now
+    def handle_error(self, failure):
+        """Handle request errors"""
+        logger.error(f"Request Failed: {failure.request.url}, Error: {failure.value}",
+                     # Optional: Log request meta for context
+                     # extra={'meta': failure.request.meta}
+                     )
+        # Consider yielding a specific error item if needed by pipeline, otherwise just log
