@@ -189,5 +189,3 @@ The script is executed via `python run.py` with various command-line flags.
 
 2.  **Log File:** (Default: `library_search.log`, configurable in `settings.py`)
     * Contains detailed runtime logging. Check this file for errors or unexpected behavior. Use `-v` for maximum detail.
-
-## Project Structure
